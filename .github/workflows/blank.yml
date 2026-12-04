@@ -1,0 +1,115 @@
+name: SourceForge to Gofile
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'Link do pliku (SourceForge lub dowolny bezpośredni URL)'
+        required: true
+        type: string
+      filename:
+        description: 'Własna nazwa pliku (opcjonalnie — zostaw puste dla auto)'
+        required: false
+        default: ''
+        type: string
+      gofile_region:
+        description: 'Serwer Gofile'
+        required: false
+        default: 'eu-par'
+        type: choice
+        options:
+          - eu-par
+          - auto
+          - na-nyc
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Zainstaluj narzędzia
+        run: sudo apt-get update && sudo apt-get install -y aria2 jq
+
+      - name: Pobierz plik
+        id: download
+        env:
+          INPUT_URL: ${{ inputs.url }}
+          CUSTOM_NAME: ${{ inputs.filename }}
+        run: |
+          set -euo pipefail
+          mkdir -p dl
+          cd dl
+
+          # Wyciągnij nazwę pliku z URL (usuwając /download i query string)
+          if [ -n "$CUSTOM_NAME" ]; then
+            OUT_NAME="$CUSTOM_NAME"
+          else
+            CLEAN_URL="${INPUT_URL%%\?*}"
+            CLEAN_URL="${CLEAN_URL%/download}"
+            OUT_NAME="$(basename "$CLEAN_URL")"
+            # URL-decode (%20 itp.)
+            OUT_NAME="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$OUT_NAME")"
+          fi
+
+          echo "Pobieram jako: $OUT_NAME"
+
+          # SourceForge daje bezpośredni plik przy User-Agent Wget/curl
+          if ! aria2c -x 16 -s 16 -k 1M \
+              --max-tries=5 --retry-wait=3 \
+              --user-agent="Wget/1.21.4" \
+              -o "$OUT_NAME" "$INPUT_URL"; then
+            echo "aria2c nie dał rady, próbuję curl..."
+            curl -fL --retry 5 -A "Wget/1.21.4" -o "$OUT_NAME" "$INPUT_URL"
+          fi
+
+          SIZE_BYTES=$(stat -c%s "$OUT_NAME")
+          SIZE_HUMAN=$(du -h "$OUT_NAME" | cut -f1)
+          FILE_TYPE=$(file -b "$OUT_NAME")
+          echo "Pobrano: $OUT_NAME ($SIZE_HUMAN, $FILE_TYPE)"
+
+          if [ "$SIZE_BYTES" -lt 100000 ] && echo "$FILE_TYPE" | grep -qi "HTML"; then
+            echo "::error::Pobrano stronę HTML zamiast pliku! Sprawdź link."
+            exit 1
+          fi
+
+          echo "file_path=$(pwd)/$OUT_NAME" >> "$GITHUB_OUTPUT"
+          echo "file_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+          echo "file_size=$SIZE_HUMAN" >> "$GITHUB_OUTPUT"
+
+      - name: Wrzuć na Gofile
+        id: upload
+        env:
+          FILE_PATH: ${{ steps.download.outputs.file_path }}
+          FILE_NAME: ${{ steps.download.outputs.file_name }}
+          FILE_SIZE: ${{ steps.download.outputs.file_size }}
+          REGION: ${{ inputs.gofile_region }}
+        run: |
+          set -euo pipefail
+
+          case "$REGION" in
+            eu-par) ENDPOINT="https://upload-eu-par.gofile.io/uploadfile" ;;
+            na-nyc) ENDPOINT="https://upload-na-nyc.gofile.io/uploadfile" ;;
+            *)      ENDPOINT="https://upload.gofile.io/uploadfile" ;;
+          esac
+
+          echo "Wysyłam na $ENDPOINT ..."
+          RESP=$(curl --fail-with-body -sS -X POST "$ENDPOINT" -F "file=@${FILE_PATH}")
+          echo "$RESP" | jq .
+
+          STATUS=$(echo "$RESP" | jq -r '.status')
+          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+
+          if [ "$STATUS" != "ok" ] || [ -z "$LINK" ]; then
+            echo "::error::Upload na Gofile nie powiódł się!"
+            exit 1
+          fi
+
+          {
+            echo "## Gotowe! 🎉"
+            echo ""
+            echo "- **Plik:** \`$FILE_NAME\`"
+            echo "- **Rozmiar:** \`$FILE_SIZE\`"
+            echo "- **Region Gofile:** \`$REGION\`"
+            echo "- **Link do pobrania:** $LINK"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "LINK: $LINK"
