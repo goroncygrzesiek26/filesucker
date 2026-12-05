@@ -1,4 +1,4 @@
-name: SourceForge to Gofile
+name: FileSucker Mirror
 
 on:
   push:
@@ -21,6 +21,16 @@ on:
         required: false
         default: ''
         type: string
+      target:
+        description: 'Gdzie wrzucić pobrane pliki'
+        required: false
+        default: 'gofile'
+        type: choice
+        options:
+          - gofile
+          - pixeldrain
+          - gofile+pixeldrain
+          - artifacts
       gofile_region:
         description: 'Serwer Gofile'
         required: false
@@ -52,13 +62,15 @@ jobs:
       - name: Zainstaluj narzędzia
         run: sudo apt-get update && sudo apt-get install -y aria2 jq file
 
-      - name: Pobierz i wrzuć na Gofile
+      - name: Pobierz i wrzuć pliki
         env:
           INPUT_URL: ${{ inputs.url }}
           LINKS_FILE: ${{ inputs.links_file || 'links.txt' }}
           CUSTOM_NAME: ${{ inputs.filename }}
+          TARGET: ${{ inputs.target || 'gofile' }}
           REGION: ${{ inputs.gofile_region || 'eu-par' }}
           SAME_FOLDER: ${{ inputs.same_folder != false }}
+          PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
         run: |
           set -euo pipefail
 
@@ -91,13 +103,13 @@ jobs:
             exit 1
           fi
 
-          echo "Znaleziono linków do przetworzenia: $TOTAL"
-          mkdir -p dl
+          echo "Znaleziono linków do przetworzenia: $TOTAL (cel: $TARGET)"
+          mkdir -p dl artifacts
 
           {
-            echo "## Wyniki mirrorowania ($REGION)"
+            echo "## Wyniki mirrorowania ($TARGET)"
             echo ""
-            echo "| # | Plik | Rozmiar | Status | Link Gofile |"
+            echo "| # | Plik | Rozmiar | Status | Linki |"
             echo "|---|---|---|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -188,51 +200,105 @@ jobs:
               continue
             fi
 
-            echo "Wysyłam $CURR_NAME na $ENDPOINT ..."
-            CURL_ARGS=(--fail-with-body -sS -X POST "$ENDPOINT" -F "file=@${OUT_PATH}")
-            if [ "$SAME_FOLDER" = "true" ] && [ -n "$FOLDER_ID" ] && [ -n "$GUEST_TOKEN" ]; then
-              CURL_ARGS+=(-H "Authorization: Bearer ${GUEST_TOKEN}" -F "folderId=${FOLDER_ID}")
-            fi
-
-            UPLOAD_OK=false
-            RESP=""
-            STATUS=""
-            LINK=""
-            for ATTEMPT in 1 2 3; do
-              echo "Próba uploadu $ATTEMPT/3..."
-              if RESP=$(curl "${CURL_ARGS[@]}"); then
-                echo "$RESP" | jq .
-                STATUS=$(echo "$RESP" | jq -r '.status // empty')
-                LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
-                if [ "$STATUS" = "ok" ] && [ -n "$LINK" ]; then
-                  UPLOAD_OK=true
-                  break
-                fi
-              fi
-              if [ "$ATTEMPT" -lt 3 ]; then
-                echo "Upload nie powiódł się, ponawiam za 5s..."
-                sleep 5
-              fi
-            done
-
-            if [ "$UPLOAD_OK" != "true" ]; then
-              echo "::warning::Upload na Gofile nie powiódł się po 3 próbach dla: $CURR_NAME"
-              echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ❌ Błąd uploadu | - |" >> "$GITHUB_STEP_SUMMARY"
+            # Tryb GitHub Artifacts: przenieś plik do artifacts/ zamiast wysyłać na zewnętrzny host
+            if [ "$TARGET" = "artifacts" ]; then
+              mv "$OUT_PATH" "artifacts/$CURR_NAME"
               rm -rf "$ITEM_DIR"
-              FAIL_COUNT=$((FAIL_COUNT + 1))
+              echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ✅ OK | GitHub Artifact |" >> "$GITHUB_STEP_SUMMARY"
+              OK_COUNT=$((OK_COUNT + 1))
               continue
             fi
 
-            # Zapamiętaj folder i token z 1. uploadu, żeby kolejne pliki wpadły w to samo miejsce
-            if [ "$SAME_FOLDER" = "true" ] && [ -z "$FOLDER_ID" ]; then
-              FOLDER_ID=$(echo "$RESP" | jq -r '.data.parentFolder // empty')
-              GUEST_TOKEN=$(echo "$RESP" | jq -r '.data.guestToken // empty')
-              SHARED_LINK="$LINK"
+            LINKS_CELL=""
+            ITEM_OK=false
+
+            # Upload na Gofile
+            if [ "$TARGET" = "gofile" ] || [ "$TARGET" = "gofile+pixeldrain" ]; then
+              echo "Wysyłam $CURR_NAME na Gofile ($ENDPOINT)..."
+              CURL_ARGS=(--fail-with-body -sS -X POST "$ENDPOINT" -F "file=@${OUT_PATH}")
+              if [ "$SAME_FOLDER" = "true" ] && [ -n "$FOLDER_ID" ] && [ -n "$GUEST_TOKEN" ]; then
+                CURL_ARGS+=(-H "Authorization: Bearer ${GUEST_TOKEN}" -F "folderId=${FOLDER_ID}")
+              fi
+
+              GF_OK=false
+              RESP=""
+              GF_LINK=""
+              for ATTEMPT in 1 2 3; do
+                echo "Gofile próba $ATTEMPT/3..."
+                if RESP=$(curl "${CURL_ARGS[@]}"); then
+                  echo "$RESP" | jq .
+                  STATUS=$(echo "$RESP" | jq -r '.status // empty')
+                  GF_LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+                  if [ "$STATUS" = "ok" ] && [ -n "$GF_LINK" ]; then
+                    GF_OK=true
+                    break
+                  fi
+                fi
+                [ "$ATTEMPT" -lt 3 ] && sleep 5
+              done
+
+              if [ "$GF_OK" = "true" ]; then
+                if [ "$SAME_FOLDER" = "true" ] && [ -z "$FOLDER_ID" ]; then
+                  FOLDER_ID=$(echo "$RESP" | jq -r '.data.parentFolder // empty')
+                  GUEST_TOKEN=$(echo "$RESP" | jq -r '.data.guestToken // empty')
+                  SHARED_LINK="$GF_LINK"
+                fi
+                echo "GOFILE [$IDX/$TOTAL]: $GF_LINK"
+                LINKS_CELL="[Gofile]($GF_LINK)"
+                ITEM_OK=true
+              else
+                echo "::warning::Upload na Gofile nie powiódł się dla: $CURR_NAME"
+                LINKS_CELL="Gofile: ❌"
+              fi
             fi
 
-            echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ✅ OK | $LINK |" >> "$GITHUB_STEP_SUMMARY"
-            echo "LINK [$IDX/$TOTAL]: $LINK"
-            OK_COUNT=$((OK_COUNT + 1))
+            # Upload na Pixeldrain
+            if [ "$TARGET" = "pixeldrain" ] || [ "$TARGET" = "gofile+pixeldrain" ]; then
+              ENCODED_NAME="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$CURR_NAME")"
+              PD_URL="https://pixeldrain.com/api/file/${ENCODED_NAME}"
+              echo "Wysyłam $CURR_NAME na Pixeldrain..."
+
+              PD_ARGS=(--fail-with-body -sS -T "$OUT_PATH")
+              if [ -n "${PIXELDRAIN_API_KEY:-}" ]; then
+                PD_ARGS+=(-u ":${PIXELDRAIN_API_KEY}")
+              fi
+
+              PD_OK=false
+              PD_RESP=""
+              PD_LINK=""
+              for ATTEMPT in 1 2 3; do
+                echo "Pixeldrain próba $ATTEMPT/3..."
+                if PD_RESP=$(curl "${PD_ARGS[@]}" "$PD_URL"); then
+                  echo "$PD_RESP" | jq .
+                  PD_ID=$(echo "$PD_RESP" | jq -r '.id // empty')
+                  if [ -n "$PD_ID" ]; then
+                    PD_LINK="https://pixeldrain.com/u/${PD_ID}"
+                    PD_OK=true
+                    break
+                  fi
+                fi
+                [ "$ATTEMPT" -lt 3 ] && sleep 5
+              done
+
+              if [ "$PD_OK" = "true" ]; then
+                echo "PIXELDRAIN [$IDX/$TOTAL]: $PD_LINK"
+                [ -n "$LINKS_CELL" ] && LINKS_CELL="${LINKS_CELL} \| "
+                LINKS_CELL="${LINKS_CELL}[Pixeldrain]($PD_LINK)"
+                ITEM_OK=true
+              else
+                echo "::warning::Upload na Pixeldrain nie powiódł się dla: $CURR_NAME"
+                [ -n "$LINKS_CELL" ] && LINKS_CELL="${LINKS_CELL} \| "
+                LINKS_CELL="${LINKS_CELL}Pixeldrain: ❌"
+              fi
+            fi
+
+            if [ "$ITEM_OK" = "true" ]; then
+              echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ✅ OK | $LINKS_CELL |" >> "$GITHUB_STEP_SUMMARY"
+              OK_COUNT=$((OK_COUNT + 1))
+            else
+              echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ❌ Błąd uploadu | $LINKS_CELL |" >> "$GITHUB_STEP_SUMMARY"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+            fi
 
             # Sprzątaj od razu, żeby nie zapchać dysku runnera
             rm -rf "$ITEM_DIR"
@@ -248,3 +314,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           [ "$OK_COUNT" -gt 0 ] || exit 1
+
+      - name: Wrzuć pliki jako GitHub Artifact
+        if: inputs.target == 'artifacts'
+        uses: actions/upload-artifact@v4
+        with:
+          name: filesucker-files
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
