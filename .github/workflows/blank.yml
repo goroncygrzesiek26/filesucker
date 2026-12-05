@@ -1,14 +1,23 @@
 name: SourceForge to Gofile
 
 on:
+  push:
+    paths:
+      - 'links.txt'
   workflow_dispatch:
     inputs:
       url:
-        description: 'Link do pliku (SourceForge lub dowolny bezpośredni URL)'
-        required: true
+        description: 'Pojedynczy link (zostaw puste, żeby użyć pliku .txt z repo)'
+        required: false
+        default: ''
+        type: string
+      links_file:
+        description: 'Plik .txt z linkami w repo (1 link w linii, opcjonalnie URL|nazwa.zip)'
+        required: false
+        default: 'links.txt'
         type: string
       filename:
-        description: 'Własna nazwa pliku (opcjonalnie — zostaw puste dla auto)'
+        description: 'Własna nazwa pliku (tylko dla pojedynczego URL)'
         required: false
         default: ''
         type: string
@@ -21,67 +30,29 @@ on:
           - eu-par
           - auto
           - na-nyc
+      same_folder:
+        description: 'Wrzuć wszystkie pliki do jednego folderu Gofile'
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   mirror:
     runs-on: ubuntu-latest
     steps:
-      - name: Zainstaluj narzędzia
-        run: sudo apt-get update && sudo apt-get install -y aria2 jq
+      - name: Pobierz repo (dla pliku .txt)
+        uses: actions/checkout@v4
 
-      - name: Pobierz plik
-        id: download
+      - name: Zainstaluj narzędzia
+        run: sudo apt-get update && sudo apt-get install -y aria2 jq file
+
+      - name: Pobierz i wrzuć na Gofile
         env:
           INPUT_URL: ${{ inputs.url }}
+          LINKS_FILE: ${{ inputs.links_file || 'links.txt' }}
           CUSTOM_NAME: ${{ inputs.filename }}
-        run: |
-          set -euo pipefail
-          mkdir -p dl
-          cd dl
-
-          # Wyciągnij nazwę pliku z URL (usuwając /download i query string)
-          if [ -n "$CUSTOM_NAME" ]; then
-            OUT_NAME="$CUSTOM_NAME"
-          else
-            CLEAN_URL="${INPUT_URL%%\?*}"
-            CLEAN_URL="${CLEAN_URL%/download}"
-            OUT_NAME="$(basename "$CLEAN_URL")"
-            # URL-decode (%20 itp.)
-            OUT_NAME="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$OUT_NAME")"
-          fi
-
-          echo "Pobieram jako: $OUT_NAME"
-
-          # SourceForge daje bezpośredni plik przy User-Agent Wget/curl
-          if ! aria2c -x 16 -s 16 -k 1M \
-              --max-tries=5 --retry-wait=3 \
-              --user-agent="Wget/1.21.4" \
-              -o "$OUT_NAME" "$INPUT_URL"; then
-            echo "aria2c nie dał rady, próbuję curl..."
-            curl -fL --retry 5 -A "Wget/1.21.4" -o "$OUT_NAME" "$INPUT_URL"
-          fi
-
-          SIZE_BYTES=$(stat -c%s "$OUT_NAME")
-          SIZE_HUMAN=$(du -h "$OUT_NAME" | cut -f1)
-          FILE_TYPE=$(file -b "$OUT_NAME")
-          echo "Pobrano: $OUT_NAME ($SIZE_HUMAN, $FILE_TYPE)"
-
-          if [ "$SIZE_BYTES" -lt 100000 ] && echo "$FILE_TYPE" | grep -qi "HTML"; then
-            echo "::error::Pobrano stronę HTML zamiast pliku! Sprawdź link."
-            exit 1
-          fi
-
-          echo "file_path=$(pwd)/$OUT_NAME" >> "$GITHUB_OUTPUT"
-          echo "file_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
-          echo "file_size=$SIZE_HUMAN" >> "$GITHUB_OUTPUT"
-
-      - name: Wrzuć na Gofile
-        id: upload
-        env:
-          FILE_PATH: ${{ steps.download.outputs.file_path }}
-          FILE_NAME: ${{ steps.download.outputs.file_name }}
-          FILE_SIZE: ${{ steps.download.outputs.file_size }}
-          REGION: ${{ inputs.gofile_region }}
+          REGION: ${{ inputs.gofile_region || 'eu-par' }}
+          SAME_FOLDER: ${{ inputs.same_folder != false }}
         run: |
           set -euo pipefail
 
@@ -91,25 +62,147 @@ jobs:
             *)      ENDPOINT="https://upload.gofile.io/uploadfile" ;;
           esac
 
-          echo "Wysyłam na $ENDPOINT ..."
-          RESP=$(curl --fail-with-body -sS -X POST "$ENDPOINT" -F "file=@${FILE_PATH}")
-          echo "$RESP" | jq .
+          # Zbuduj listę wpisów (URL lub URL|nazwa)
+          QUEUE_FILE="$(mktemp)"
+          if [ -n "$INPUT_URL" ]; then
+            if [ -n "$CUSTOM_NAME" ]; then
+              printf '%s|%s\n' "$INPUT_URL" "$CUSTOM_NAME" > "$QUEUE_FILE"
+            else
+              printf '%s\n' "$INPUT_URL" > "$QUEUE_FILE"
+            fi
+          else
+            if [ ! -f "$LINKS_FILE" ]; then
+              echo "::error::Brak pliku '$LINKS_FILE' w repo i nie podano pojedynczego URL!"
+              exit 1
+            fi
+            tr -d '\r' < "$LINKS_FILE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+              | grep -v '^$' | grep -v '^#' > "$QUEUE_FILE" || true
+          fi
 
-          STATUS=$(echo "$RESP" | jq -r '.status')
-          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
-
-          if [ "$STATUS" != "ok" ] || [ -z "$LINK" ]; then
-            echo "::error::Upload na Gofile nie powiódł się!"
+          TOTAL=$(wc -l < "$QUEUE_FILE")
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "::error::Lista linków jest pusta!"
             exit 1
           fi
 
+          echo "Znaleziono linków do przetworzenia: $TOTAL"
+          mkdir -p dl
+
           {
-            echo "## Gotowe! 🎉"
+            echo "## Wyniki mirrorowania ($REGION)"
             echo ""
-            echo "- **Plik:** \`$FILE_NAME\`"
-            echo "- **Rozmiar:** \`$FILE_SIZE\`"
-            echo "- **Region Gofile:** \`$REGION\`"
-            echo "- **Link do pobrania:** $LINK"
+            echo "| # | Plik | Rozmiar | Status | Link Gofile |"
+            echo "|---|---|---|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          echo "LINK: $LINK"
+          FOLDER_ID=""
+          GUEST_TOKEN=""
+          SHARED_LINK=""
+          IDX=0
+          OK_COUNT=0
+          FAIL_COUNT=0
+
+          while IFS= read -r LINE; do
+            IDX=$((IDX + 1))
+
+            # Obsługa opcjonalnego formatu: URL|wlasna_nazwa.zip
+            if [[ "$LINE" == *"|"* ]]; then
+              CURR_URL="${LINE%%|*}"
+              CURR_NAME="${LINE#*|}"
+            else
+              CURR_URL="$LINE"
+              CLEAN_URL="${CURR_URL%%\?*}"
+              CLEAN_URL="${CLEAN_URL%/download}"
+              CURR_NAME="$(basename "$CLEAN_URL")"
+              CURR_NAME="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$CURR_NAME")"
+            fi
+
+            [ -z "$CURR_NAME" ] && CURR_NAME="file_${IDX}.bin"
+            OUT_PATH="dl/$CURR_NAME"
+            rm -f "$OUT_PATH"
+
+            echo "========================================"
+            echo "[$IDX/$TOTAL] Pobieram: $CURR_NAME"
+
+            DL_OK=true
+            if ! aria2c -x 16 -s 16 -k 1M \
+                --max-tries=5 --retry-wait=3 \
+                --user-agent="Wget/1.21.4" \
+                -d dl -o "$CURR_NAME" "$CURR_URL"; then
+              echo "aria2c nie dał rady, próbuję curl..."
+              if ! curl -fL --retry 5 -A "Wget/1.21.4" -o "$OUT_PATH" "$CURR_URL"; then
+                DL_OK=false
+              fi
+            fi
+
+            if [ "$DL_OK" != "true" ] || [ ! -f "$OUT_PATH" ]; then
+              echo "::warning::Nie udało się pobrać: $CURR_URL"
+              echo "| $IDX | \`$CURR_NAME\` | - | ❌ Błąd pobierania | - |" >> "$GITHUB_STEP_SUMMARY"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+              continue
+            fi
+
+            SIZE_BYTES=$(stat -c%s "$OUT_PATH")
+            SIZE_HUMAN=$(du -h "$OUT_PATH" | cut -f1)
+            FILE_TYPE=$(file -b "$OUT_PATH")
+            echo "Pobrano: $CURR_NAME ($SIZE_HUMAN, $FILE_TYPE)"
+
+            if [ "$SIZE_BYTES" -lt 100000 ] && echo "$FILE_TYPE" | grep -qi "HTML"; then
+              echo "::warning::Pobrano HTML zamiast pliku dla: $CURR_URL"
+              echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ❌ HTML zamiast pliku | - |" >> "$GITHUB_STEP_SUMMARY"
+              rm -f "$OUT_PATH"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+              continue
+            fi
+
+            echo "Wysyłam $CURR_NAME na $ENDPOINT ..."
+            CURL_ARGS=(--fail-with-body -sS -X POST "$ENDPOINT" -F "file=@${OUT_PATH}")
+            if [ "$SAME_FOLDER" = "true" ] && [ -n "$FOLDER_ID" ] && [ -n "$GUEST_TOKEN" ]; then
+              CURL_ARGS+=(-H "Authorization: Bearer ${GUEST_TOKEN}" -F "folderId=${FOLDER_ID}")
+            fi
+
+            if ! RESP=$(curl "${CURL_ARGS[@]}"); then
+              echo "::warning::Upload na Gofile nie powiódł się dla: $CURR_NAME"
+              echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ❌ Błąd uploadu | - |" >> "$GITHUB_STEP_SUMMARY"
+              rm -f "$OUT_PATH"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+              continue
+            fi
+
+            echo "$RESP" | jq .
+            STATUS=$(echo "$RESP" | jq -r '.status // empty')
+            LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+
+            if [ "$STATUS" != "ok" ] || [ -z "$LINK" ]; then
+              echo "::warning::Gofile zwrócił błąd dla: $CURR_NAME"
+              echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ❌ Błąd Gofile | - |" >> "$GITHUB_STEP_SUMMARY"
+              rm -f "$OUT_PATH"
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+              continue
+            fi
+
+            # Zapamiętaj folder i token z 1. uploadu, żeby kolejne pliki wpadły w to samo miejsce
+            if [ "$SAME_FOLDER" = "true" ] && [ -z "$FOLDER_ID" ]; then
+              FOLDER_ID=$(echo "$RESP" | jq -r '.data.parentFolder // empty')
+              GUEST_TOKEN=$(echo "$RESP" | jq -r '.data.guestToken // empty')
+              SHARED_LINK="$LINK"
+            fi
+
+            echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ✅ OK | $LINK |" >> "$GITHUB_STEP_SUMMARY"
+            echo "LINK [$IDX/$TOTAL]: $LINK"
+            OK_COUNT=$((OK_COUNT + 1))
+
+            # Sprzątaj od razu, żeby nie zapchać dysku runnera
+            rm -f "$OUT_PATH"
+          done < "$QUEUE_FILE"
+
+          {
+            echo ""
+            echo "**Podsumowanie:** ✅ $OK_COUNT / ❌ $FAIL_COUNT (łącznie: $TOTAL)"
+            if [ -n "$SHARED_LINK" ] && [ "$OK_COUNT" -gt 1 ]; then
+              echo ""
+              echo "📁 **Wspólny folder Gofile:** $SHARED_LINK"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [ "$OK_COUNT" -gt 0 ] || exit 1
