@@ -43,6 +43,12 @@ jobs:
       - name: Pobierz repo (dla pliku .txt)
         uses: actions/checkout@v4
 
+      - name: Zwolnij miejsce na dysku runnera
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Zainstaluj narzędzia
         run: sudo apt-get update && sudo apt-get install -y aria2 jq file
 
@@ -106,9 +112,11 @@ jobs:
             IDX=$((IDX + 1))
 
             # Obsługa opcjonalnego formatu: URL|wlasna_nazwa.zip
+            HAS_CUSTOM_NAME=false
             if [[ "$LINE" == *"|"* ]]; then
               CURR_URL="${LINE%%|*}"
               CURR_NAME="${LINE#*|}"
+              HAS_CUSTOM_NAME=true
             else
               CURR_URL="$LINE"
               CLEAN_URL="${CURR_URL%%\?*}"
@@ -118,26 +126,51 @@ jobs:
             fi
 
             [ -z "$CURR_NAME" ] && CURR_NAME="file_${IDX}.bin"
-            OUT_PATH="dl/$CURR_NAME"
-            rm -f "$OUT_PATH"
+            ITEM_DIR="dl/item_${IDX}"
+            rm -rf "$ITEM_DIR"
+            mkdir -p "$ITEM_DIR"
 
             echo "========================================"
             echo "[$IDX/$TOTAL] Pobieram: $CURR_NAME"
 
             DL_OK=true
-            if ! aria2c -x 16 -s 16 -k 1M \
-                --max-tries=5 --retry-wait=3 \
-                --user-agent="Wget/1.21.4" \
-                -d dl -o "$CURR_NAME" "$CURR_URL"; then
-              echo "aria2c nie dał rady, próbuję curl..."
-              if ! curl -fL --retry 5 -A "Wget/1.21.4" -o "$OUT_PATH" "$CURR_URL"; then
-                DL_OK=false
+            if [ "$HAS_CUSTOM_NAME" = "true" ]; then
+              if ! aria2c -x 16 -s 16 -k 1M \
+                  --max-tries=5 --retry-wait=3 \
+                  --user-agent="Wget/1.21.4" \
+                  -d "$ITEM_DIR" -o "$CURR_NAME" "$CURR_URL"; then
+                echo "aria2c nie dał rady, próbuję curl..."
+                if ! curl -fL --retry 5 -A "Wget/1.21.4" -o "$ITEM_DIR/$CURR_NAME" "$CURR_URL"; then
+                  DL_OK=false
+                fi
+              fi
+              OUT_PATH="$ITEM_DIR/$CURR_NAME"
+            else
+              # Pozwól serwerowi podać prawdziwą nazwę przez Content-Disposition
+              if ! aria2c -x 16 -s 16 -k 1M \
+                  --max-tries=5 --retry-wait=3 \
+                  --content-disposition=true \
+                  --auto-file-renaming=false \
+                  --user-agent="Wget/1.21.4" \
+                  -d "$ITEM_DIR" "$CURR_URL"; then
+                echo "aria2c nie dał rady, próbuję curl..."
+                rm -rf "${ITEM_DIR:?}"/*
+                if ! (cd "$ITEM_DIR" && curl -fLJO --retry 5 -A "Wget/1.21.4" "$CURR_URL"); then
+                  if ! curl -fL --retry 5 -A "Wget/1.21.4" -o "$ITEM_DIR/$CURR_NAME" "$CURR_URL"; then
+                    DL_OK=false
+                  fi
+                fi
+              fi
+              OUT_PATH=$(find "$ITEM_DIR" -maxdepth 1 -type f | head -n 1 || true)
+              if [ -n "$OUT_PATH" ]; then
+                CURR_NAME="$(basename "$OUT_PATH")"
               fi
             fi
 
-            if [ "$DL_OK" != "true" ] || [ ! -f "$OUT_PATH" ]; then
+            if [ "$DL_OK" != "true" ] || [ -z "${OUT_PATH:-}" ] || [ ! -f "$OUT_PATH" ]; then
               echo "::warning::Nie udało się pobrać: $CURR_URL"
               echo "| $IDX | \`$CURR_NAME\` | - | ❌ Błąd pobierania | - |" >> "$GITHUB_STEP_SUMMARY"
+              rm -rf "$ITEM_DIR"
               FAIL_COUNT=$((FAIL_COUNT + 1))
               continue
             fi
@@ -150,7 +183,7 @@ jobs:
             if [ "$SIZE_BYTES" -lt 100000 ] && echo "$FILE_TYPE" | grep -qi "HTML"; then
               echo "::warning::Pobrano HTML zamiast pliku dla: $CURR_URL"
               echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ❌ HTML zamiast pliku | - |" >> "$GITHUB_STEP_SUMMARY"
-              rm -f "$OUT_PATH"
+              rm -rf "$ITEM_DIR"
               FAIL_COUNT=$((FAIL_COUNT + 1))
               continue
             fi
@@ -161,22 +194,31 @@ jobs:
               CURL_ARGS+=(-H "Authorization: Bearer ${GUEST_TOKEN}" -F "folderId=${FOLDER_ID}")
             fi
 
-            if ! RESP=$(curl "${CURL_ARGS[@]}"); then
-              echo "::warning::Upload na Gofile nie powiódł się dla: $CURR_NAME"
+            UPLOAD_OK=false
+            RESP=""
+            STATUS=""
+            LINK=""
+            for ATTEMPT in 1 2 3; do
+              echo "Próba uploadu $ATTEMPT/3..."
+              if RESP=$(curl "${CURL_ARGS[@]}"); then
+                echo "$RESP" | jq .
+                STATUS=$(echo "$RESP" | jq -r '.status // empty')
+                LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+                if [ "$STATUS" = "ok" ] && [ -n "$LINK" ]; then
+                  UPLOAD_OK=true
+                  break
+                fi
+              fi
+              if [ "$ATTEMPT" -lt 3 ]; then
+                echo "Upload nie powiódł się, ponawiam za 5s..."
+                sleep 5
+              fi
+            done
+
+            if [ "$UPLOAD_OK" != "true" ]; then
+              echo "::warning::Upload na Gofile nie powiódł się po 3 próbach dla: $CURR_NAME"
               echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ❌ Błąd uploadu | - |" >> "$GITHUB_STEP_SUMMARY"
-              rm -f "$OUT_PATH"
-              FAIL_COUNT=$((FAIL_COUNT + 1))
-              continue
-            fi
-
-            echo "$RESP" | jq .
-            STATUS=$(echo "$RESP" | jq -r '.status // empty')
-            LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
-
-            if [ "$STATUS" != "ok" ] || [ -z "$LINK" ]; then
-              echo "::warning::Gofile zwrócił błąd dla: $CURR_NAME"
-              echo "| $IDX | \`$CURR_NAME\` | $SIZE_HUMAN | ❌ Błąd Gofile | - |" >> "$GITHUB_STEP_SUMMARY"
-              rm -f "$OUT_PATH"
+              rm -rf "$ITEM_DIR"
               FAIL_COUNT=$((FAIL_COUNT + 1))
               continue
             fi
@@ -193,7 +235,7 @@ jobs:
             OK_COUNT=$((OK_COUNT + 1))
 
             # Sprzątaj od razu, żeby nie zapchać dysku runnera
-            rm -f "$OUT_PATH"
+            rm -rf "$ITEM_DIR"
           done < "$QUEUE_FILE"
 
           {
