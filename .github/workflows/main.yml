@@ -3,8 +3,13 @@ name: Samsung AP Extractor to Gofile
 on:
   workflow_dispatch:
     inputs:
+      firmware_url:
+        description: 'Bezpośredni link do firmware (.zip / .7z / .tar.md5) — jeśli podasz, pomija samloader'
+        required: false
+        default: ''
+        type: string
       model:
-        description: 'Model (np. SM-S901E)'
+        description: 'Model (np. SM-S901E) — używane gdy firmware_url jest puste'
         required: false
         default: 'SM-S901E'
         type: string
@@ -19,9 +24,9 @@ on:
         default: '352497337708509'
         type: string
       version:
-        description: 'Wersja firmware (PDA/CSC/CP/PDA)'
+        description: 'Wersja firmware (zostaw puste, żeby użyć samloader checkupdate)'
         required: false
-        default: 'S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6'
+        default: ''
         type: string
       gofile_region:
         description: 'Serwer Gofile'
@@ -60,19 +65,65 @@ jobs:
           df -h
 
       - name: Install dependencies
+        env:
+          FIRMWARE_URL: ${{ inputs.firmware_url }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full lz4 zip curl jq
-          python3 -m pip install --upgrade pip
-          pip install git+https://github.com/adamwasowicz9-yansk/samloader.git
+          sudo apt-get install -y p7zip-full lz4 zip curl jq aria2 file
+          if [ -z "$FIRMWARE_URL" ]; then
+            python3 -m pip install --upgrade pip
+            pip install git+https://github.com/adamwasowicz9-yansk/samloader.git
+          fi
 
-      - name: Download firmware
+      - name: Download firmware (URL)
+        if: ${{ inputs.firmware_url != '' }}
+        env:
+          FIRMWARE_URL: ${{ inputs.firmware_url }}
+        run: |
+          set -euo pipefail
+          CLEAN_URL="${FIRMWARE_URL%%\?*}"
+          CLEAN_URL="${CLEAN_URL%/download}"
+          ORIG_NAME="$(basename "$CLEAN_URL")"
+          ORIG_NAME="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$ORIG_NAME")"
+          [ -z "$ORIG_NAME" ] && ORIG_NAME="firmware.zip"
+
+          echo "Pobieram z URL: $ORIG_NAME"
+          if ! aria2c -x 16 -s 16 -k 1M --max-tries=5 --retry-wait=3 --user-agent="Wget/1.21.4" -o "$ORIG_NAME" "$FIRMWARE_URL"; then
+            echo "aria2c nie dał rady, próbuję curl..."
+            curl -fL --retry 5 -A "Wget/1.21.4" -o "$ORIG_NAME" "$FIRMWARE_URL"
+          fi
+
+          SIZE_BYTES=$(stat -c%s "$ORIG_NAME")
+          FILE_TYPE=$(file -b "$ORIG_NAME")
+          echo "Pobrano: $ORIG_NAME ($(du -h "$ORIG_NAME" | cut -f1), $FILE_TYPE)"
+          if [ "$SIZE_BYTES" -lt 100000 ] && echo "$FILE_TYPE" | grep -qi "HTML"; then
+            echo "::error::Pobrano stronę HTML zamiast pliku firmware! Sprawdź link."
+            exit 1
+          fi
+
+          BASE_TAG="${ORIG_NAME%.tar.md5}"
+          BASE_TAG="${BASE_TAG%.zip}"
+          BASE_TAG="${BASE_TAG%.7z}"
+          BASE_TAG="${BASE_TAG%.tar}"
+          echo "DOWNLOADED_FILE=$ORIG_NAME" >> "$GITHUB_ENV"
+          echo "ZIP_BASE_TAG=$BASE_TAG" >> "$GITHUB_ENV"
+
+      - name: Download & Decrypt firmware (samloader)
+        if: ${{ inputs.firmware_url == '' }}
         env:
           MODEL: ${{ inputs.model || 'SM-S901E' }}
           REGION: ${{ inputs.region || 'XXV' }}
           IMEI: ${{ inputs.imei || '352497337708509' }}
-          VERSION: ${{ inputs.version || 'S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6' }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
+          VERSION="$INPUT_VERSION"
+          if [ -z "$VERSION" ]; then
+            echo "Brak podanej wersji — sprawdzam najnowszą przez samloader checkupdate..."
+            VERSION=$(samloader -m "$MODEL" -r "$REGION" -i "$IMEI" checkupdate | tail -n 1 | tr -d '\r\n')
+            echo "Wykryta wersja: $VERSION"
+          fi
+
           samloader \
             -m "$MODEL" \
             -r "$REGION" \
@@ -81,12 +132,6 @@ jobs:
             -v "$VERSION" \
             -o firmware.zip.enc4
 
-      - name: Decrypt firmware
-        env:
-          MODEL: ${{ inputs.model || 'SM-S901E' }}
-          REGION: ${{ inputs.region || 'XXV' }}
-          VERSION: ${{ inputs.version || 'S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6' }}
-        run: |
           samloader \
             -m "$MODEL" \
             -r "$REGION" \
@@ -96,45 +141,74 @@ jobs:
             -o firmware.zip
           rm -f firmware.zip.enc4
 
-      - name: Extract ONLY AP File (Save Disk Space)
+          PDA="${VERSION%%/*}"
+          echo "DOWNLOADED_FILE=firmware.zip" >> "$GITHUB_ENV"
+          echo "ZIP_BASE_TAG=AP_${PDA}" >> "$GITHUB_ENV"
+
+      - name: Extract AP / tar.md5 File (Save Disk Space)
         run: |
+          set -euo pipefail
           mkdir -p ap_raw
 
-          # Wyciągamy TYLKO plik AP bezpośrednio do folderu ap_raw
-          7z e firmware.zip -oap_raw "AP_*.tar.md5" -r
+          case "$DOWNLOADED_FILE" in
+            *.tar.md5|*.tar)
+              echo "Pobrany plik to już archiwum tar/tar.md5: $DOWNLOADED_FILE"
+              mv "$DOWNLOADED_FILE" ap_raw/
+              ;;
+            *)
+              # Najpierw próbujemy wyciągnąć AP_*.tar.md5 (firmware 4-plikowy)
+              7z e "$DOWNLOADED_FILE" -oap_raw "AP_*.tar.md5" -r || true
 
-          # Natychmiast usuwamy wielki firmware.zip, aby zwolnić miejsce
-          rm -f firmware.zip
+              # Fallback dla firmware 1-plikowego (np. *_HOME.tar.md5) lub zwykłego .tar
+              if [ -z "$(find ap_raw -maxdepth 1 -type f)" ]; then
+                echo "Brak AP_*.tar.md5 — próbuję wyciągnąć dowolny *.tar.md5 / *.tar (firmware 1-plikowy)..."
+                7z e "$DOWNLOADED_FILE" -oap_raw "*.tar.md5" -r || true
+              fi
+              if [ -z "$(find ap_raw -maxdepth 1 -type f)" ]; then
+                7z e "$DOWNLOADED_FILE" -oap_raw "*.tar" -r || true
+              fi
 
-          echo "Selected AP:"
+              # Natychmiast usuwamy wielkie archiwum źródłowe, aby zwolnić miejsce
+              rm -f "$DOWNLOADED_FILE"
+              ;;
+          esac
+
+          if [ -z "$(find ap_raw -maxdepth 1 -type f)" ]; then
+            echo "::error::Nie znaleziono pliku .tar.md5 ani .tar w archiwum!"
+            exit 1
+          fi
+
+          echo "Wybrany plik do rozpakowania:"
           ls -lh ap_raw/
 
       # — Wypakuj AP (obsługa tar.md5 / tar)
       - name: Wypakuj AP z tar.md5
         run: |
+          set -euo pipefail
           mkdir -p ap_extracted
           TARFILE=$(find ap_raw -name "*.tar.md5" | head -n 1)
           if [ -n "$TARFILE" ]; then
-            echo "Znaleziono AP jako tar.md5: $TARFILE"
+            echo "Znaleziono tar.md5: $TARFILE"
             tar -x -f "$TARFILE" -C ap_extracted/
           else
             TARFILE=$(find ap_raw -name "*.tar" | head -n 1)
             if [ -n "$TARFILE" ]; then
-              echo "Znaleziono AP jako .tar: $TARFILE"
+              echo "Znaleziono .tar: $TARFILE"
               tar -x -f "$TARFILE" -C ap_extracted/
             else
-              echo "::error::Nie znaleziono pliku AP (.tar.md5 / .tar)!"
+              echo "::error::Nie znaleziono pliku (.tar.md5 / .tar)!"
               exit 1
             fi
           fi
 
           rm -rf ap_raw
-          echo "=== Zawartość folderu po ekstrakcji AP ==="
+          echo "=== Zawartość folderu po ekstrakcji ==="
           ls -lh ap_extracted/
 
       # — Dekompresja lz4
       - name: Zdekompresuj obrazy lz4
         run: |
+          set -euo pipefail
           cd ap_extracted
           for f in *.lz4; do
             [ -f "$f" ] || continue
@@ -148,11 +222,10 @@ jobs:
       # — Pakowanie do ZIP z wielowątkową kompresją (7z -tzip)
       - name: Spakuj obrazy do ZIP
         env:
-          VERSION: ${{ inputs.version || 'S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6' }}
           COMP_LEVEL: ${{ inputs.compression_level || '7' }}
         run: |
-          PDA="${VERSION%%/*}"
-          ZIP_NAME="AP_${PDA}_images.zip"
+          set -euo pipefail
+          ZIP_NAME="${ZIP_BASE_TAG}_images.zip"
           echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
 
           cd ap_extracted
