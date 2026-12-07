@@ -32,6 +32,17 @@ on:
           - eu-par
           - auto
           - na-nyc
+      compression_level:
+        description: 'Poziom kompresji ZIP (0=store, 5=normal, 7=max, 9=ultra)'
+        required: false
+        default: '7'
+        type: choice
+        options:
+          - '7'
+          - '9'
+          - '5'
+          - '1'
+          - '0'
 
 jobs:
   download-fw:
@@ -134,21 +145,22 @@ jobs:
           echo "=== Rozpakowane obrazy ==="
           ls -lh
 
-      # — Pakowanie do ZIP bez kompresji (store)
-      - name: Spakuj obrazy do ZIP (store)
+      # — Pakowanie do ZIP z wielowątkową kompresją (7z -tzip)
+      - name: Spakuj obrazy do ZIP
         env:
           VERSION: ${{ inputs.version || 'S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6' }}
+          COMP_LEVEL: ${{ inputs.compression_level || '7' }}
         run: |
           PDA="${VERSION%%/*}"
           ZIP_NAME="AP_${PDA}_images.zip"
           echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
 
           cd ap_extracted
-          zip -0 "../$ZIP_NAME" *
+          7z a -tzip -mx="$COMP_LEVEL" -mmt=on "../$ZIP_NAME" *
           cd ..
 
           rm -rf ap_extracted
-          echo "=== Gotowy ZIP ==="
+          echo "=== Gotowy ZIP (poziom kompresji: $COMP_LEVEL) ==="
           ls -lh "$ZIP_NAME"
 
       # — Upload na Gofile
