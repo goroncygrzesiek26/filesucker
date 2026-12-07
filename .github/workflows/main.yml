@@ -1,7 +1,37 @@
-name: Samsung AP Extractor
+name: Samsung AP Extractor to Gofile
 
 on:
   workflow_dispatch:
+    inputs:
+      model:
+        description: 'Model (np. SM-S901E)'
+        required: false
+        default: 'SM-S901E'
+        type: string
+      region:
+        description: 'CSC / Region (np. XXV)'
+        required: false
+        default: 'XXV'
+        type: string
+      imei:
+        description: 'IMEI / Serial'
+        required: false
+        default: '352497337708509'
+        type: string
+      version:
+        description: 'Wersja firmware (PDA/CSC/CP/PDA)'
+        required: false
+        default: 'S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6'
+        type: string
+      gofile_region:
+        description: 'Serwer Gofile'
+        required: false
+        default: 'eu-par'
+        type: choice
+        options:
+          - eu-par
+          - auto
+          - na-nyc
 
 jobs:
   download-fw:
@@ -16,57 +46,145 @@ jobs:
           sudo rm -rf /opt/ghc
           sudo rm -rf "/usr/local/share/boost"
           sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+          df -h
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full
+          sudo apt-get install -y p7zip-full lz4 zip curl jq
           python3 -m pip install --upgrade pip
           pip install git+https://github.com/adamwasowicz9-yansk/samloader.git
 
       - name: Download firmware
+        env:
+          MODEL: ${{ inputs.model || 'SM-S901E' }}
+          REGION: ${{ inputs.region || 'XXV' }}
+          IMEI: ${{ inputs.imei || '352497337708509' }}
+          VERSION: ${{ inputs.version || 'S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6' }}
         run: |
           samloader \
-            -m SM-S901E \
-            -r XXV \
-            -i 352497337708509 \
+            -m "$MODEL" \
+            -r "$REGION" \
+            -i "$IMEI" \
             download \
-            -v "S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6" \
+            -v "$VERSION" \
             -o firmware.zip.enc4
 
       - name: Decrypt firmware
+        env:
+          MODEL: ${{ inputs.model || 'SM-S901E' }}
+          REGION: ${{ inputs.region || 'XXV' }}
+          VERSION: ${{ inputs.version || 'S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6' }}
         run: |
           samloader \
-            -m SM-S901E \
-            -r XXV \
+            -m "$MODEL" \
+            -r "$REGION" \
             decrypt \
-            -v "S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6" \
+            -v "$VERSION" \
             -i firmware.zip.enc4 \
             -o firmware.zip
           rm -f firmware.zip.enc4
 
       - name: Extract ONLY AP File (Save Disk Space)
         run: |
-          mkdir -p artifact
-          
-          # Wyciągamy TYLKO plik AP bezpośrednio do folderu artifact
-          7z e firmware.zip -oartifact "AP_*.tar.md5" -r
-          
-          # Natychmiast usuwamy wielki firmware.zip, aby zwolnić miejsce przed uploadem
+          mkdir -p ap_raw
+
+          # Wyciągamy TYLKO plik AP bezpośrednio do folderu ap_raw
+          7z e firmware.zip -oap_raw "AP_*.tar.md5" -r
+
+          # Natychmiast usuwamy wielki firmware.zip, aby zwolnić miejsce
           rm -f firmware.zip
 
-          # Zmiana nazwy wyciągniętego pliku wewnątrz folderu artifact
-          cd artifact
-          mv AP_*.tar.md5 AP.tar.md5
+          echo "Selected AP:"
+          ls -lh ap_raw/
+
+      # — Wypakuj AP (obsługa tar.md5 / tar)
+      - name: Wypakuj AP z tar.md5
+        run: |
+          mkdir -p ap_extracted
+          TARFILE=$(find ap_raw -name "*.tar.md5" | head -n 1)
+          if [ -n "$TARFILE" ]; then
+            echo "Znaleziono AP jako tar.md5: $TARFILE"
+            tar -x -f "$TARFILE" -C ap_extracted/
+          else
+            TARFILE=$(find ap_raw -name "*.tar" | head -n 1)
+            if [ -n "$TARFILE" ]; then
+              echo "Znaleziono AP jako .tar: $TARFILE"
+              tar -x -f "$TARFILE" -C ap_extracted/
+            else
+              echo "::error::Nie znaleziono pliku AP (.tar.md5 / .tar)!"
+              exit 1
+            fi
+          fi
+
+          rm -rf ap_raw
+          echo "=== Zawartość folderu po ekstrakcji AP ==="
+          ls -lh ap_extracted/
+
+      # — Dekompresja lz4
+      - name: Zdekompresuj obrazy lz4
+        run: |
+          cd ap_extracted
+          for f in *.lz4; do
+            [ -f "$f" ] || continue
+            echo "Dekompresuję: $f"
+            lz4 -d -f "$f" "${f%.lz4}"
+            rm -f "$f"
+          done
+          echo "=== Rozpakowane obrazy ==="
+          ls -lh
+
+      # — Pakowanie do ZIP bez kompresji (store)
+      - name: Spakuj obrazy do ZIP (store)
+        env:
+          VERSION: ${{ inputs.version || 'S901EXXSDGZB6/S901EOXMDGZB6/S901EXXSDGZB6/S901EXXSDGZB6' }}
+        run: |
+          PDA="${VERSION%%/*}"
+          ZIP_NAME="AP_${PDA}_images.zip"
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
+          cd ap_extracted
+          zip -0 "../$ZIP_NAME" *
           cd ..
 
-          echo "Selected AP size:"
-          ls -lh artifact/AP.tar.md5
+          rm -rf ap_extracted
+          echo "=== Gotowy ZIP ==="
+          ls -lh "$ZIP_NAME"
 
-      - name: Upload AP artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: AP_S901EXXSDGZB6
-          path: artifact/AP.tar.md5
-          compression-level: 0
-          retention-days: 7
+      # — Upload na Gofile
+      - name: Upload ZIP na Gofile
+        env:
+          GOFILE_REGION: ${{ inputs.gofile_region || 'eu-par' }}
+        run: |
+          set -euo pipefail
+
+          case "$GOFILE_REGION" in
+            eu-par) ENDPOINT="https://upload-eu-par.gofile.io/uploadfile" ;;
+            na-nyc) ENDPOINT="https://upload-na-nyc.gofile.io/uploadfile" ;;
+            *)      ENDPOINT="https://upload.gofile.io/uploadfile" ;;
+          esac
+
+          SIZE_HUMAN=$(du -h "$ZIP_NAME" | cut -f1)
+          echo "Wysyłam $ZIP_NAME ($SIZE_HUMAN) na $ENDPOINT ..."
+
+          RESP=$(curl --fail-with-body -sS -X POST "$ENDPOINT" -F "file=@${ZIP_NAME}")
+          echo "$RESP" | jq .
+
+          STATUS=$(echo "$RESP" | jq -r '.status // empty')
+          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+
+          if [ "$STATUS" != "ok" ] || [ -z "$LINK" ]; then
+            echo "::error::Gofile zwrócił błąd podczas uploadu!"
+            exit 1
+          fi
+
+          echo "LINK GOFILE: $LINK"
+          {
+            echo "## Samsung AP Extractor -> Gofile ($GOFILE_REGION)"
+            echo ""
+            echo "| Plik | Rozmiar | Link Gofile |"
+            echo "|---|---|---|"
+            echo "| \`$ZIP_NAME\` | $SIZE_HUMAN | $LINK |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          rm -f "$ZIP_NAME"
